@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environments
+venv/
+env/
+.env
+
+# Application specific
+uploads/
+*.sqlite3
+
+# IDE / OS specific
+.idea/
+.vscode/
+*.DS_Store

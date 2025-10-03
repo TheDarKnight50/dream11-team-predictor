@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Your Recommended Team</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; background-color: #f4f7f6; color: #333; margin: 0; padding: 20px; }
+        .grid-container { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; max-width: 1200px; margin: auto; }
+        .card { background-color: #fff; padding: 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+        h1, h2 { color: #1a1a1a; border-bottom: 2px solid #eee; padding-bottom: 10px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { text-align: left; padding: 12px; border-bottom: 1px solid #ddd; }
+        th { background-color: #f9f9f9; }
+        .stats-panel p { display: flex; justify-content: space-between; margin: 10px 0; font-size: 16px; }
+        .stats-panel span { font-weight: bold; }
+        .role-counts { margin-top: 20px; }
+        a { color: #3498db; text-decoration: none; }
+        a:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+    <div class="grid-container">
+        <div class="team-panel card">
+            <h2>Recommended XI</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Player Name</th>
+                        <th>Team</th>
+                        <th>Role</th>
+                        <th>Credits</th>
+                        <th>Predicted FP</th>
+                        <th>Prediction Rationale</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for player in team %}
+                    <tr>
+                        <td>{{ player.player_name }}</td>
+                        <td>{{ player.team }}</td>
+                        <td>{{ player.role }}</td>
+                        <td>{{ player.credits }}</td>
+                        <td><b>{{ player.predicted_fp }}</b></td>
+                        <td><i>{{ player.explain_placeholder }}</i></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <div class="stats-panel card">
+            <h2>Budget & Rules</h2>
+            <p>Credits Used: <span>{{ stats.total_credits }} / 100</span></p>
+            <p>Total Predicted Points: <span>{{ stats.total_predicted_fp }}</span></p>
+            <div class="role-counts">
+                <h4>Role Distribution</h4>
+                {% for role, count in stats.role_counts.items() %}
+                <p>{{ role }}: <span>{{ count }}</span></p>
+                {% endfor %}
+            </div>
+            <div class="role-counts">
+                <h4>Team Distribution</h4>
+                {% for team, count in stats.team_counts.items() %}
+                <p>{{ team }}: <span>{{ count }}</span></p>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+    <div style="text-align: center; margin-top: 20px;">
+        <a href="/">Generate Another Team</a>
+    </div>
+</body>
+</html>
