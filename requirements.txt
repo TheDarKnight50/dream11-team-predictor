@@ -1,0 +1,9 @@
+pandas
+tqdm
+lightgbm
+scikit-learn
+pulp
+Flask
+shap
+numpy<2.0  # Pinning NumPy version to avoid breaking changes in 2.x
+numba
