@@ -2,11 +2,11 @@ import pandas as pd
 import numpy as np
 import os
 import lightgbm as lgb
-from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_absolute_error
 import pickle
+import re # Import the regular expression library
+import optuna
 
-# Import our data processing class from the previous step
 from feature_creator import FeatureCreator
 
 class ModelTrainer:
@@ -18,42 +18,40 @@ class ModelTrainer:
         self.features = []
 
     def create_features(self):
-        """
-        Creates a rich set of features from the historical data for model training.
-        """
-        print("Creating model features...")
+        # This is the updated method from the previous step
+        print("Creating advanced model features...")
         df = self.historical_df.copy()
         df = df.sort_values(by=['player_id', 'match_date'])
-
-        # --- Rolling Fantasy Points Features ---
-        grouped = df.groupby('player_id')['total_points']
+        
+        grouped_player = df.groupby('player_id')['total_points']
         for w in [3, 5, 10]:
-            df[f'fp_roll_mean_{w}'] = grouped.rolling(w, min_periods=1).mean().reset_index(level=0, drop=True)
-            df[f'fp_roll_std_{w}'] = grouped.rolling(w, min_periods=1).std().reset_index(level=0, drop=True)
+            df[f'fp_roll_mean_{w}'] = grouped_player.rolling(w, min_periods=1).mean().reset_index(level=0, drop=True)
+            df[f'fp_roll_std_{w}'] = grouped_player.rolling(w, min_periods=1).std().reset_index(level=0, drop=True)
         
-        # --- Expanding Features (Career Averages) ---
-        df['career_fp_mean'] = grouped.expanding(1).mean().reset_index(level=0, drop=True)
-        df['career_fp_std'] = grouped.expanding(1).std().reset_index(level=0, drop=True)
+        grouped_venue = df.groupby(['player_id', 'venue'])['total_points']
+        df['fp_venue_mean'] = grouped_venue.expanding(1).mean().reset_index(level=[0,1], drop=True)
+
+        grouped_opponent = df.groupby(['player_id', 'opponent'])['total_points']
+        df['fp_opponent_mean'] = grouped_opponent.expanding(1).mean().reset_index(level=[0,1], drop=True)
         
-        # Shift features to prevent data leakage (use stats from *before* the current match)
-        feature_cols = [col for col in df.columns if 'roll' in col or 'career' in col]
+        feature_cols = [col for col in df.columns if 'roll' in col or 'mean' in col or 'std' in col]
         df[feature_cols] = df.groupby('player_id')[feature_cols].shift(1)
-        
-        # Fill NaNs that result from shifting/rolling
         df.fillna(0, inplace=True)
 
-        # --- Categorical Features ---
         df['season'] = df['match_date'].dt.year
-        # We need a function to get roles for each row
         df['role'] = df.apply(lambda row: self._get_player_role(row['player_id'], row['season']), axis=1)
 
-        # One-Hot Encode categorical features
-        df = pd.get_dummies(df, columns=['role'], prefix='role')
+        top_venues = df['venue'].value_counts().nlargest(20).index
+        df['venue'] = df['venue'].where(df['venue'].isin(top_venues), 'Other')
+
+        top_opponents = df['opponent'].value_counts().nlargest(20).index
+        df['opponent'] = df['opponent'].where(df['opponent'].isin(top_opponents), 'Other')
+        
+        df = pd.get_dummies(df, columns=['role', 'venue', 'opponent'], prefix=['role', 'venue', 'opp'])
 
         return df
         
     def _get_player_role(self, player_id, season):
-        # Helper function to get roles (can be copied from FeatureCreator)
         seasonal_role = self.roles_season_df[(self.roles_season_df['player_id'] == player_id) & (self.roles_season_df['season'] == season)]
         if not seasonal_role.empty:
             return seasonal_role['role'].iloc[0]
@@ -62,97 +60,82 @@ class ModelTrainer:
             return global_role['role'].iloc[0]
         return 'BAT'
 
-    def train(self):
+    def tune_and_train(self):
         """
-        Trains the LightGBM model using a time-based split.
+        Uses Optuna to find the best hyperparameters and then trains the final model.
         """
         model_df = self.create_features()
         
-        # Define features (X) and target (y)
-        self.features = [col for col in model_df.columns if 'roll' in col or 'career' in col or 'role_' in col]
+        # --- FIX: Clean the column names before training ---
+        # LightGBM does not like special characters in feature names
+        original_columns = model_df.columns.tolist()
+        cleaned_columns = [re.sub(r'[^A-Za-z0-9_]+', '', col) for col in original_columns]
+        model_df.columns = cleaned_columns
+        # ---------------------------------------------------
+        
+        self.features = [col for col in model_df.columns if any(p in col for p in ['roll', 'mean', 'std', 'role_', 'venue_', 'opp_'])]
         target = 'total_points'
 
-        X = model_df[self.features]
-        y = model_df[target]
-
-        # --- Time-Aware Validation Split ---
-        # Train on data before 2024, validate on 2024 data.
-        # Note: Your dataset might have different years, adjust VALIDATION_YEAR if needed.
-        VALIDATION_YEAR = 2024 
+        VALIDATION_YEAR = 2024
         train_df = model_df[model_df['season'] < VALIDATION_YEAR]
         val_df = model_df[model_df['season'] == VALIDATION_YEAR]
-
-        if val_df.empty:
-            print(f"Warning: No data found for validation year {VALIDATION_YEAR}. Using a random split as fallback.")
-            X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42)
-        else:
-            X_train, y_train = train_df[self.features], train_df[target]
-            X_val, y_val = val_df[self.features], val_df[target]
         
-        print(f"Training on {len(X_train)} samples, validating on {len(X_val)} samples.")
+        X_train, y_train = train_df[self.features], train_df[target]
+        X_val, y_val = val_df[self.features], val_df[target]
+        
+        print(f"Tuning on {len(X_train)} samples, validating on {len(X_val)} samples.")
 
-        # --- Model Training ---
-        lgb_params = {
-            'objective': 'regression_l1', # MAE
-            'metric': 'mae',
-            'n_estimators': 1000,
-            'learning_rate': 0.05,
-            'feature_fraction': 0.8,
-            'bagging_fraction': 0.8,
-            'bagging_freq': 1,
-            'verbose': -1,
-            'n_jobs': -1,
-            'seed': 42
-        }
+        def objective(trial):
+            params = {
+                'objective': 'regression_l1', 'metric': 'mae', 'n_estimators': 1000,
+                'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.1),
+                'num_leaves': trial.suggest_int('num_leaves', 20, 100),
+                'max_depth': trial.suggest_int('max_depth', -1, 10),
+                'min_child_samples': trial.suggest_int('min_child_samples', 5, 50),
+                'feature_fraction': trial.suggest_float('feature_fraction', 0.7, 1.0),
+                'bagging_fraction': trial.suggest_float('bagging_fraction', 0.7, 1.0),
+                'bagging_freq': trial.suggest_int('bagging_freq', 1, 7),
+                'verbose': -1, 'n_jobs': -1, 'seed': 42
+            }
+            model = lgb.LGBMRegressor(**params)
+            model.fit(X_train, y_train, eval_set=[(X_val, y_val)],
+                      callbacks=[lgb.early_stopping(50, verbose=False)])
+            preds = model.predict(X_val)
+            return mean_absolute_error(y_val, preds)
 
-        self.model = lgb.LGBMRegressor(**lgb_params)
+        study = optuna.create_study(direction='minimize')
+        study.optimize(objective, n_trials=20)
 
-        self.model.fit(X_train, y_train,
-                       eval_set=[(X_val, y_val)],
-                       eval_metric='mae',
-                       callbacks=[lgb.early_stopping(100, verbose=False)])
+        print("\nBest trial found:")
+        print(f"  Validation MAE: {study.best_value}")
+        print("  Best Params: ")
+        for key, value in study.best_params.items():
+            print(f"    {key}: {value}")
 
-        # --- Evaluation ---
-        preds = self.model.predict(X_val)
-        mae = mean_absolute_error(y_val, preds)
-        print(f"\nValidation Mean Absolute Error (MAE): {mae:.2f} fantasy points")
-
+        # Train final model with best params and save it
+        final_params = study.best_params
+        final_params['n_estimators'] = 1000 # Use a high number and let early stopping find the best
+        self.model = lgb.LGBMRegressor(**final_params)
+        self.model.fit(X_train, y_train, eval_set=[(X_val, y_val)],
+                       callbacks=[lgb.early_stopping(50, verbose=True)])
+        
     def save_model(self, path='model_artifacts'):
-        """
-        Saves the trained model and feature list to the specified path.
-        """
         if self.model is None:
             raise ValueError("Model has not been trained yet. Call .train() first.")
-        
         os.makedirs(path, exist_ok=True)
         file_path = os.path.join(path, 'ProductUI_Model.pkl')
-
-        # We save the model and the list of feature columns together
-        model_payload = {
-            'model': self.model,
-            'features': self.features
-        }
-        
+        model_payload = {'model': self.model, 'features': self.features}
         with open(file_path, 'wb') as f:
             pickle.dump(model_payload, f)
-        
-        print(f"Model saved successfully to {file_path}")
-
+        print(f"\nModel saved successfully to {file_path}")
 
 if __name__ == '__main__':
-    # --- Configuration ---
     BASE_DIR = 'Product_Selection_Camp_2025'
     DATA_DIR = os.path.join(BASE_DIR, 'Input_Matches_DATA')
     ROLES_SEASON_PATH = os.path.join(BASE_DIR, 'player_roles_by_season.csv')
     ROLES_GLOBAL_PATH = os.path.join(BASE_DIR, 'player_roles_global.csv')
 
-    # 1. Load data using our feature creator
-    # This might take a minute as it processes all JSONs
     creator = FeatureCreator(DATA_DIR, ROLES_SEASON_PATH, ROLES_GLOBAL_PATH)
-    
-    # 2. Initialize and run the trainer
     trainer = ModelTrainer(creator.historical_df, creator.roles_season_df, creator.roles_global_df)
-    trainer.train()
-
-    # 3. Save the final model artifact
+    trainer.tune_and_train()
     trainer.save_model()

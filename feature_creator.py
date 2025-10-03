@@ -13,25 +13,52 @@ class FeatureCreator:
         self.historical_df = self._process_all_matches()
 
     def _process_all_matches(self):
+        """
+        Uses MatchProcessor to process all JSON files and aggregate the results.
+        (Updated to include venue and opponent)
+        """
         all_match_files = [f for f in os.listdir(self.data_dir) if f.endswith('.json')]
         all_match_dfs = []
-        print("Processing all historical match files...")
+
+        print("Processing all historical match files (with extra info)...")
         for match_file in tqdm(all_match_files):
             file_path = os.path.join(self.data_dir, match_file)
             try:
                 with open(file_path, 'r') as f:
                     info = json.load(f)['info']
-                    if 'dates' not in info or not info['dates']:
-                        continue
+                    if 'dates' not in info or not info['dates']: continue
+                    
                     match_date = pd.to_datetime(info['dates'][0])
+                    venue = info.get('venue', 'Unknown Venue')
+                    teams = info['teams']
+                    
+                    # Create opponent mapping
+                    opponent_map = {teams[0]: teams[1], teams[1]: teams[0]}
+                    
+                    # Create player-to-team mapping for this match
+                    player_team_map = {}
+                    for team in teams:
+                        for player_name in info['players'][team]:
+                            player_id = info['registry']['people'].get(player_name)
+                            if player_id:
+                                player_team_map[player_id] = team
+
                 processor = MatchProcessor(file_path)
                 match_df = processor.calculate_fantasy_points()
                 match_df['match_date'] = match_date
+                match_df['venue'] = venue
+                
+                # Add team and opponent columns
+                match_df['team'] = match_df['player_id'].map(player_team_map)
+                match_df['opponent'] = match_df['team'].map(opponent_map)
+                
                 all_match_dfs.append(match_df)
             except Exception as e:
                 print(f"Warning: Could not process file {match_file}. Error: {e}")
+
         if not all_match_dfs:
             raise FileNotFoundError("No valid match JSON files could be processed.")
+        
         full_df = pd.concat(all_match_dfs, ignore_index=True)
         full_df = full_df.sort_values(by='match_date').reset_index(drop=True)
         return full_df
