@@ -34,7 +34,9 @@ class Predictor:
         print("FeatureCreator initialized.")
 
     def _create_inference_features(self, target_player_ids, target_date):
-        # This method remains the same as before
+        """
+        Generates the features for the squads of an upcoming match.
+        """
         past_df = self.feature_creator.historical_df[self.feature_creator.historical_df['match_date'] < target_date].copy()
         if past_df.empty:
             return pd.DataFrame(0, index=target_player_ids, columns=self.model_features)
@@ -47,13 +49,19 @@ class Predictor:
         inference_df['role'] = inference_df.index.map(lambda pid: self.feature_creator.get_player_role(pid, season))
         inference_df = pd.get_dummies(inference_df, columns=['role'], prefix='role')
         
-        inference_df.fillna(0, inplace=True)
+        # --- FIX IS HERE ---
+        # Instead of filling NaNs on the whole dataframe, we will select
+        # only the columns the model needs, and then fill NaNs.
         
+        # Ensure all required model features are present, adding any that are missing
         for col in self.model_features:
             if col not in inference_df.columns:
                 inference_df[col] = 0
         
-        return inference_df[self.model_features]
+        # Select only the feature columns and then fill any remaining NaNs
+        final_features_df = inference_df[self.model_features].fillna(0)
+        
+        return final_features_df
 
     def predict_fantasy_points(self, target_match_json_path):
         """
@@ -79,27 +87,38 @@ class Predictor:
         # --- MODIFIED: Return both the predictions and the features ---
         return credits_df, features_df
 
-    def solve_for_best_xi(self, players_df):
-        # This method remains the same as before
+    def solve_for_best_xi(self, players_df, objective_col='predicted_fp'):
+        """
+        Uses PuLP to select the optimal 11 players based on constraints.
+        Now accepts an 'objective_col' to maximize either predicted or actual points.
+        """
         players = players_df.set_index('player_id')
         player_ids = players.index.tolist()
+
         prob = LpProblem("FantasyTeamOptimization", LpMaximize)
         player_vars = LpVariable.dicts("Player", player_ids, 0, 1, 'Binary')
+        
+        # --- MODIFIED: Use the objective_col parameter ---
         prob += lpSum(
-            players.loc[i, 'predicted_fp'] * player_vars[i] -
+            players.loc[i, objective_col] * player_vars[i] -
             0.001 * players.loc[i, 'credits'] * player_vars[i] +
             0.0001 * (1 if players.loc[i, 'role'] == 'AR' else 0) * player_vars[i]
             for i in player_ids
         )
+
         prob += lpSum([player_vars[i] for i in player_ids]) == 11
         prob += lpSum([players.loc[i, 'credits'] * player_vars[i] for i in player_ids]) <= 100
+        
         for role, min_val, max_val in [('WK', 1, 4), ('BAT', 3, 6), ('AR', 1, 4), ('BOWL', 3, 6)]:
             prob += lpSum([player_vars[i] for i in player_ids if players.loc[i, 'role'] == role]) >= min_val
             prob += lpSum([player_vars[i] for i in player_ids if players.loc[i, 'role'] == role]) <= max_val
+            
         for team in players['team'].unique():
             prob += lpSum([player_vars[i] for i in player_ids if players.loc[i, 'team'] == team]) <= 7
             prob += lpSum([player_vars[i] for i in player_ids if players.loc[i, 'team'] == team]) >= 1
+
         prob.solve(PULP_CBC_CMD(msg=0))
+        
         selected_ids = [i for i in player_ids if player_vars[i].varValue == 1]
         return players.loc[selected_ids].reset_index()
 
@@ -109,27 +128,18 @@ class Predictor:
         """
         print(f"\nGenerating recommendation for {os.path.basename(target_match_json_path)}...")
         
-        # 1. Predict points and get features for all players
         all_players_predictions, features_df = self.predict_fantasy_points(target_match_json_path)
         
-        # 2. Solve for the best 11-player team
-        recommended_xi = self.solve_for_best_xi(all_players_predictions)
+        # --- MODIFIED: Explicitly pass the objective column ---
+        recommended_xi = self.solve_for_best_xi(all_players_predictions, objective_col='predicted_fp')
         
-        # --- NEW: Generate SHAP explanations for the selected players ---
-        # Filter features for only the selected players to save computation
         selected_features_df = features_df.loc[recommended_xi['player_id']]
-        
-        # Calculate SHAP values
         shap_values = self.explainer.shap_values(selected_features_df)
         
-        # Create a human-readable summary for each player
         rationales = []
         for i, player_id in enumerate(recommended_xi['player_id']):
-            # Create a series of SHAP values for this player
             shap_series = pd.Series(shap_values[i], index=selected_features_df.columns)
-            # Get the top 3 contributing features (positive or negative)
             top_features = shap_series.abs().nlargest(3).index
-            
             summary_parts = []
             for feature in top_features:
                 val = shap_series[feature]
